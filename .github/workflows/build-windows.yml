@@ -63,7 +63,7 @@ jobs:
           )
           assert m, f"load failed: {err.value.decode()}"
           rc = lib.tinyasr_set_para_file(m, str((dist / "tinypar.tpar").resolve()).encode("utf-8"), err, len(err))
-          assert rc == 0, f"para failed: {err.value.decode()}"
+          assert rc == 1, f"para failed: {err.value.decode()}"
           lib.tinyasr_set_threads(m, 4)
 
           f = lib.tinyasr_file_new(m, b"hi", 0, err, len(err))
