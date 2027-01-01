@@ -44,7 +44,7 @@ int main(int argc, char **argv) {
     float buf[16000]; // 1 second of 16 kHz mono float32 audio
     size_t n;
     while ((n = fread(buf, sizeof(float), 16000, fp)) > 0) {
-        if (tinyasr_file_push(f, buf, n) != 0) break;
+        tinyasr_file_push(f, buf, n);
         const char *json;
         while ((json = tinyasr_file_next(f)) != NULL) {
             printf("%s\n", json);
