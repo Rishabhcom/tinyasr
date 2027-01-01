@@ -54,6 +54,35 @@ enum MergeMode {
     Separate,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TimestampMode {
+    Para,
+    Seg,
+    Srt,
+    None,
+}
+
+impl TimestampMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Para => "para",
+            Self::Seg => "seg",
+            Self::Srt => "srt",
+            Self::None => "none",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "para" | "paragraph" | "paragraphs" | "1" | "true" | "on" => Some(Self::Para),
+            "seg" | "segment" | "segments" | "line" | "lines" => Some(Self::Seg),
+            "srt" | "sub" | "subtitle" => Some(Self::Srt),
+            "none" | "off" | "0" | "false" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
 struct Config {
     models_dir: Option<PathBuf>,
     ffmpeg: String,
@@ -61,6 +90,7 @@ struct Config {
     threads: u32,
     beam: u32,
     paragraphs: bool,
+    timestamps: TimestampMode,
     merge: MergeMode,
     skip_existing: bool,
     self_test: bool,
@@ -72,14 +102,26 @@ impl Default for Config {
             models_dir: None,
             ffmpeg: "ffmpeg".to_string(),
             language: "hi".to_string(),
-            threads: 4,
+            threads: 6,
             beam: 0,
             paragraphs: true,
+            timestamps: TimestampMode::Para,
             merge: MergeMode::Auto,
             skip_existing: true,
             self_test: false,
         }
     }
+}
+
+struct Word {
+    text: String,
+    start: f64,
+    end: f64,
+    join: bool,
+}
+
+fn is_newline_word(w: &Word) -> bool {
+    !w.text.is_empty() && w.text.chars().all(|c| c == '\n' || c == '\r')
 }
 
 fn model_for_lang(lang: &str) -> Option<&'static str> {
@@ -209,6 +251,32 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    fn parse_f64(&mut self) -> Option<f64> {
+        self.skip_ws();
+        let start = self.pos;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return None;
+        }
+        match std::str::from_utf8(&self.bytes[start..self.pos])
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+        {
+            Some(v) => Some(v),
+            None => {
+                self.pos = start;
+                None
+            }
+        }
+    }
+
     fn skip_value(&mut self) {
         self.skip_ws();
         match self.peek() {
@@ -268,10 +336,11 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn append_words(&mut self, out: &mut String) {
+    fn parse_words(&mut self) -> Vec<Word> {
+        let mut words = Vec::new();
         self.skip_ws();
         if self.peek() != Some(b'[') {
-            return;
+            return words;
         }
         self.pos += 1;
         loop {
@@ -282,6 +351,8 @@ impl<'a> JsonParser<'a> {
             if self.peek() == Some(b'{') {
                 self.pos += 1;
                 let mut text = String::new();
+                let mut start = 0.0f64;
+                let mut end = 0.0f64;
                 let mut join = false;
                 loop {
                     self.skip_ws();
@@ -298,20 +369,36 @@ impl<'a> JsonParser<'a> {
                     if self.peek() == Some(b':') {
                         self.pos += 1;
                     }
-                    if key == "text" {
-                        if let Some(val) = self.parse_string() {
-                            text = val;
-                        } else {
-                            self.skip_value();
+                    match key.as_str() {
+                        "text" => {
+                            if let Some(val) = self.parse_string() {
+                                text = val;
+                            } else {
+                                self.skip_value();
+                            }
                         }
-                    } else if key == "join" {
-                        if let Some(val) = self.parse_bool() {
-                            join = val;
-                        } else {
-                            self.skip_value();
+                        "start" => {
+                            if let Some(val) = self.parse_f64() {
+                                start = val;
+                            } else {
+                                self.skip_value();
+                            }
                         }
-                    } else {
-                        self.skip_value();
+                        "end" => {
+                            if let Some(val) = self.parse_f64() {
+                                end = val;
+                            } else {
+                                self.skip_value();
+                            }
+                        }
+                        "join" => {
+                            if let Some(val) = self.parse_bool() {
+                                join = val;
+                            } else {
+                                self.skip_value();
+                            }
+                        }
+                        _ => self.skip_value(),
                     }
                     self.skip_ws();
                     if self.peek() == Some(b',') {
@@ -319,17 +406,7 @@ impl<'a> JsonParser<'a> {
                     }
                 }
                 if !text.is_empty() {
-                    if join
-                        || text == "\n"
-                        || text == "\n\n"
-                        || out.is_empty()
-                        || out.ends_with('\n')
-                    {
-                        out.push_str(&text);
-                    } else {
-                        out.push(' ');
-                        out.push_str(&text);
-                    }
+                    words.push(Word { text, start, end, join });
                 }
             } else {
                 self.skip_value();
@@ -338,6 +415,187 @@ impl<'a> JsonParser<'a> {
             if self.peek() == Some(b',') {
                 self.pos += 1;
             }
+        }
+        words
+    }
+}
+
+// ==========================================
+//         TRANSCRIPT FORMATTERS
+// ==========================================
+
+fn format_time(seconds: f64) -> String {
+    let s = seconds.max(0.0) as u64;
+    let h = s / 3600;
+    let m = (s % 3600) / 60;
+    let sec = s % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{sec:02}")
+    } else {
+        format!("{m:02}:{sec:02}")
+    }
+}
+
+fn format_srt_time(seconds: f64) -> String {
+    let total_ms = (seconds.max(0.0) * 1000.0).round() as u64;
+    let ms = total_ms % 1000;
+    let total_s = total_ms / 1000;
+    let h = total_s / 3600;
+    let m = (total_s % 3600) / 60;
+    let s = total_s % 60;
+    format!("{h:02}:{m:02}:{s:02},{ms:03}")
+}
+
+fn join_words(words: &[&Word]) -> String {
+    let mut s = String::new();
+    for w in words {
+        if w.join || s.is_empty() {
+            s.push_str(&w.text);
+        } else {
+            s.push(' ');
+            s.push_str(&w.text);
+        }
+    }
+    s
+}
+
+fn format_transcript(chunks: &[Vec<Word>], mode: TimestampMode) -> String {
+    match mode {
+        TimestampMode::None => {
+            let mut out = String::new();
+            for chunk in chunks {
+                for w in chunk {
+                    if w.join || is_newline_word(w) || out.is_empty() || out.ends_with('\n') {
+                        out.push_str(&w.text);
+                    } else {
+                        out.push(' ');
+                        out.push_str(&w.text);
+                    }
+                }
+            }
+            out.trim().to_string()
+        }
+        TimestampMode::Para => {
+            let mut out = String::new();
+            let mut pending_break = String::new();
+            let mut at_line_start = true;
+
+            for chunk in chunks {
+                for w in chunk {
+                    if is_newline_word(w) {
+                        if !out.is_empty() {
+                            if w.text.len() > pending_break.len() {
+                                pending_break = w.text.clone();
+                            }
+                            at_line_start = true;
+                        }
+                        continue;
+                    }
+                    if at_line_start {
+                        if !out.is_empty() {
+                            if pending_break.is_empty() {
+                                out.push('\n');
+                            } else {
+                                out.push_str(&pending_break);
+                            }
+                        }
+                        pending_break.clear();
+                        out.push_str(&format!("[{}] ", format_time(w.start)));
+                        out.push_str(&w.text);
+                        at_line_start = false;
+                    } else {
+                        if !w.join {
+                            out.push(' ');
+                        }
+                        out.push_str(&w.text);
+                    }
+                }
+            }
+            out.trim().to_string()
+        }
+        TimestampMode::Seg => {
+            let mut lines = Vec::new();
+            for chunk in chunks {
+                let mut sub: Vec<&Word> = Vec::new();
+                for w in chunk {
+                    if is_newline_word(w) {
+                        if !sub.is_empty() {
+                            let start = sub[0].start;
+                            let end = sub[sub.len() - 1].end.max(start);
+                            lines.push(format!(
+                                "[{} - {}] {}",
+                                format_time(start),
+                                format_time(end),
+                                join_words(&sub)
+                            ));
+                            sub.clear();
+                        }
+                    } else {
+                        sub.push(w);
+                    }
+                }
+                if !sub.is_empty() {
+                    let start = sub[0].start;
+                    let end = sub[sub.len() - 1].end.max(start);
+                    lines.push(format!(
+                        "[{} - {}] {}",
+                        format_time(start),
+                        format_time(end),
+                        join_words(&sub)
+                    ));
+                }
+            }
+            lines.join("\n")
+        }
+        TimestampMode::Srt => {
+            let mut cues: Vec<String> = Vec::new();
+            let mut cur: Vec<&Word> = Vec::new();
+            let mut cur_chars: usize = 0;
+
+            let mut flush_cue = |cur: &mut Vec<&Word>, cur_chars: &mut usize| {
+                if cur.is_empty() {
+                    return;
+                }
+                let idx = cues.len() + 1;
+                let start = cur[0].start;
+                let mut end = cur[cur.len() - 1].end;
+                if end <= start {
+                    end = start + 0.1;
+                }
+                cues.push(format!(
+                    "{idx}\n{} --> {}\n{}",
+                    format_srt_time(start),
+                    format_srt_time(end),
+                    join_words(cur)
+                ));
+                cur.clear();
+                *cur_chars = 0;
+            };
+
+            for chunk in chunks {
+                for w in chunk {
+                    if is_newline_word(w) {
+                        flush_cue(&mut cur, &mut cur_chars);
+                        continue;
+                    }
+                    if let Some(prev) = cur.last() {
+                        let gap = w.start - prev.end;
+                        let next_len = cur_chars + w.text.chars().count() + usize::from(!w.join);
+                        if gap > 0.8 || cur.len() >= 14 || next_len > 84 {
+                            flush_cue(&mut cur, &mut cur_chars);
+                        }
+                    }
+                    cur_chars += w.text.chars().count() + usize::from(!cur.is_empty() && !w.join);
+                    cur.push(w);
+
+                    let ends_sentence = w.text.ends_with(['.', '?', '!', '।']);
+                    if ends_sentence && cur.len() >= 6 {
+                        flush_cue(&mut cur, &mut cur_chars);
+                    }
+                }
+            }
+            flush_cue(&mut cur, &mut cur_chars);
+            cues.join("\n\n")
         }
     }
 }
@@ -418,7 +676,7 @@ impl TinyAsr {
         Ok(handle)
     }
 
-    fn drain(session: &FileSession, out: &mut String) {
+    fn drain(session: &FileSession, chunks: &mut Vec<Vec<Word>>) {
         loop {
             let ptr = unsafe { tinyasr_file_next(session.ptr) };
             if ptr.is_null() {
@@ -426,7 +684,10 @@ impl TinyAsr {
             }
             let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy();
             let mut parser = JsonParser::new(&s);
-            parser.append_words(out);
+            let words = parser.parse_words();
+            if !words.is_empty() {
+                chunks.push(words);
+            }
         }
     }
 
@@ -454,6 +715,7 @@ impl TinyAsr {
         media_file: &Path,
         lang: &str,
         beam: u32,
+        ts_mode: TimestampMode,
         duration: Option<f64>,
     ) -> Result<String, String> {
         let session = self.new_session(lang, beam)?;
@@ -483,7 +745,7 @@ impl TinyAsr {
             s
         });
 
-        let mut out = String::new();
+        let mut chunks: Vec<Vec<Word>> = Vec::new();
         let mut total_samples: u64 = 0;
         let start_t = Instant::now();
         let mut last_ui = Instant::now();
@@ -529,7 +791,7 @@ impl TinyAsr {
                     if !samples.is_empty() {
                         total_samples += samples.len() as u64;
                         unsafe { tinyasr_file_push(session.ptr, samples.as_ptr(), samples.len()) };
-                        Self::drain(&session, &mut out);
+                        Self::drain(&session, &mut chunks);
 
                         if last_ui.elapsed().as_millis() >= 150 {
                             last_len = render_progress(
@@ -581,31 +843,19 @@ impl TinyAsr {
             true,
         );
         unsafe { tinyasr_file_finish(session.ptr) };
-        Self::drain(&session, &mut out);
+        Self::drain(&session, &mut chunks);
 
         if last_len > 0 {
             println!();
         }
 
-        Ok(out.trim().to_string())
+        Ok(format_transcript(&chunks, ts_mode))
     }
 }
 
 // ==========================================
 //             PROGRESS & HELPERS
 // ==========================================
-
-fn format_time(seconds: f64) -> String {
-    let s = seconds.max(0.0) as u64;
-    let h = s / 3600;
-    let m = (s % 3600) / 60;
-    let sec = s % 60;
-    if h > 0 {
-        format!("{h}:{m:02}:{sec:02}")
-    } else {
-        format!("{m:02}:{sec:02}")
-    }
-}
 
 fn render_progress(
     audio_sec: f64,
@@ -888,6 +1138,11 @@ fn load_optional_ini(cfg: &mut Config) {
                     cfg.paragraphs = b;
                 }
             }
+            "timestamps" | "ts" => {
+                if let Some(mode) = TimestampMode::parse(val) {
+                    cfg.timestamps = mode;
+                }
+            }
             "skip_existing" => {
                 if let Some(b) = parse_bool_val(val) {
                     cfg.skip_existing = b;
@@ -909,15 +1164,18 @@ fn print_help() {
     println!();
     println!("Usage: tinyasr-batch [OPTIONS]");
     println!("  -l, --lang <CODE>     Language: hi (Hinglish, default), hi-Deva, en");
-    println!("  -t, --threads <N>     CPU threads (default: 4)");
+    println!("  -t, --threads <N>     CPU threads (default: 6)");
     println!("  -b, --beam <N>        Beam width: 0=default(4), 1=greedy fastest");
+    println!("      --ts <MODE>       Timestamps: para (default), seg, srt, none");
+    println!("      --srt             Shortcut for --ts srt (saves <filename>.srt)");
+    println!("      --no-ts           Shortcut for --ts none (plain text)");
     println!("  -m, --models <DIR>    Folder containing .tzf, silero_vad.onnx, tinypar.tpar");
     println!("      --ffmpeg <PATH>   Path to ffmpeg executable (default: ffmpeg)");
     println!("      --merge           Always merge output into <folder_name>.txt");
     println!("      --separate        Always save individual <filename>.txt files");
     println!("      --no-skip         Do not skip existing transcripts (auto-number instead)");
     println!("      --no-para         Disable tinypar paragraph splitting");
-    println!("      --self-test       Verify models load and run 1s silence test");
+    println!("      --self-test       Verify models load, JSON timestamps, and 1s silence test");
     println!("  -h, --help            Show this help message");
 }
 
@@ -940,6 +1198,13 @@ fn parse_args(cfg: &mut Config) -> Result<bool, String> {
                 let v = args.next().ok_or("Missing value for --beam")?;
                 cfg.beam = v.parse::<u32>().map_err(|_| "Invalid --beam value")?;
             }
+            "--ts" | "--timestamps" => {
+                let v = args.next().ok_or("Missing value for --ts (use para, seg, srt, none)")?;
+                cfg.timestamps = TimestampMode::parse(&v)
+                    .ok_or_else(|| format!("Invalid --ts mode '{v}' (use: para, seg, srt, none)"))?;
+            }
+            "--srt" => cfg.timestamps = TimestampMode::Srt,
+            "--no-ts" => cfg.timestamps = TimestampMode::None,
             "-m" | "--models" => {
                 let v = args.next().ok_or("Missing value for --models")?;
                 cfg.models_dir = Some(PathBuf::from(v));
@@ -983,6 +1248,23 @@ fn run_self_test(models_dir: &Path, cfg: &Config) -> Result<(), String> {
     if ver < 10 {
         return Err(format!("Unexpected tinyasr_version: {ver}"));
     }
+
+    // Verify timestamp parser & formatters
+    let sample = r#"[{"text":"Hello","start":1.25,"end":1.8},{"text":"world.","start":1.9,"end":2.4},{"text":"\n\n","start":2.4,"end":2.4,"join":true},{"text":"Next.","start":65.0,"end":66.5}]"#;
+    let parsed = vec![JsonParser::new(sample).parse_words()];
+    let para = format_transcript(&parsed, TimestampMode::Para);
+    let seg = format_transcript(&parsed, TimestampMode::Seg);
+    let srt = format_transcript(&parsed, TimestampMode::Srt);
+    if !para.contains("[00:01] Hello world.\n\n[01:05] Next.") {
+        return Err(format!("Unexpected para format: {para:?}"));
+    }
+    if !seg.contains("[00:01 - 00:02] Hello world.") || !seg.contains("[01:05 - 01:06] Next.") {
+        return Err(format!("Unexpected seg format: {seg:?}"));
+    }
+    if !srt.contains("00:00:01,250 --> 00:00:02,400") || !srt.contains("00:01:05,000 --> 00:01:06,500") {
+        return Err(format!("Unexpected srt format: {srt:?}"));
+    }
+
     let model_name = model_for_lang(&cfg.language)
         .ok_or_else(|| format!("Unsupported language: {}", cfg.language))?;
     let asr = TinyAsr::load(models_dir, model_name, cfg.threads, cfg.paragraphs)?;
@@ -992,8 +1274,8 @@ fn run_self_test(models_dir: &Path, cfg: &Config) -> Result<(), String> {
         tinyasr_file_push(session.ptr, silence.as_ptr(), silence.len());
         tinyasr_file_finish(session.ptr);
     }
-    let mut out = String::new();
-    TinyAsr::drain(&session, &mut out);
+    let mut chunks = Vec::new();
+    TinyAsr::drain(&session, &mut chunks);
     println!("SELF-TEST PASSED!");
     Ok(())
 }
@@ -1070,6 +1352,8 @@ fn main() {
         return;
     }
 
+    let out_ext = if cfg.timestamps == TimestampMode::Srt { ".srt" } else { ".txt" };
+
     println!("\n[ Batch Media Transcriber - TinyASR Native ]");
     println!("\n--- Detected Files ---");
     for (i, f) in media_files.iter().enumerate() {
@@ -1078,9 +1362,13 @@ fn main() {
     }
 
     println!("\nSelection Options:");
-    println!("  [Enter / all] Transcribe ALL files -> <folder_name>.txt");
-    println!("  [3]           Single file -> <filename>.txt");
-    println!("  [1 2 / 2-5]   Specific files or range -> separate <filename>.txt");
+    if cfg.timestamps == TimestampMode::Srt {
+        println!("  [Enter / all] Transcribe ALL files -> separate <filename>.srt");
+    } else {
+        println!("  [Enter / all] Transcribe ALL files -> <folder_name>.txt");
+    }
+    println!("  [3]           Single file -> <filename>{out_ext}");
+    println!("  [1 2 / 2-5]   Specific files or range -> separate <filename>{out_ext}");
 
     print!("\nChoice: ");
     let _ = io::stdout().flush();
@@ -1105,10 +1393,14 @@ fn main() {
 
     let selected_files: Vec<&PathBuf> = indices.iter().map(|&i| &media_files[i]).collect();
 
-    let use_merge = match cfg.merge {
-        MergeMode::Auto => selected_all && selected_files.len() > 1,
-        MergeMode::Always => true,
-        MergeMode::Separate => false,
+    let use_merge = if cfg.timestamps == TimestampMode::Srt {
+        false
+    } else {
+        match cfg.merge {
+            MergeMode::Auto => selected_all && selected_files.len() > 1,
+            MergeMode::Always => true,
+            MergeMode::Separate => false,
+        }
     };
 
     let folder_name = base_dir
@@ -1117,14 +1409,16 @@ fn main() {
         .unwrap_or_else(|| "transcript".to_string());
     let merged_stem = sanitize_filename(&folder_name, "transcript");
     let merged_path = if use_merge {
-        Some(get_unique_path(&base_dir, &merged_stem, ".txt"))
+        Some(get_unique_path(&base_dir, &merged_stem, out_ext))
     } else {
         None
     };
 
     println!(
-        "\n[+] Loading TinyASR ({model_name}, lang='{}', threads={})...",
-        cfg.language, cfg.threads
+        "\n[+] Loading TinyASR ({model_name}, lang='{}', threads={}, ts={})...",
+        cfg.language,
+        cfg.threads,
+        cfg.timestamps.as_str()
     );
     let asr = match TinyAsr::load(&models_dir, model_name, cfg.threads, cfg.paragraphs) {
         Ok(a) => a,
@@ -1141,7 +1435,7 @@ fn main() {
             mp.file_name().unwrap_or_default().to_string_lossy()
         );
     } else {
-        println!("[+] Output mode: individual <filename>.txt per file");
+        println!("[+] Output mode: individual <filename>{out_ext} per file");
     }
 
     let mut merged_started = false;
@@ -1177,7 +1471,7 @@ fn main() {
             }
             used_stems.insert(stem.to_ascii_lowercase());
 
-            let candidate = base_dir.join(format!("{stem}.txt"));
+            let candidate = base_dir.join(format!("{stem}{out_ext}"));
             let exists_non_empty = candidate.is_file()
                 && candidate.metadata().map(|m| m.len() > 0).unwrap_or(false);
             if cfg.skip_existing && exists_non_empty {
@@ -1191,13 +1485,20 @@ fn main() {
             out_file = Some(if cfg.skip_existing {
                 candidate
             } else {
-                get_unique_path(&base_dir, &stem, ".txt")
+                get_unique_path(&base_dir, &stem, out_ext)
             });
         }
 
         let duration = get_media_duration(ffprobe_bin.as_deref(), media);
         let t0 = Instant::now();
-        match asr.transcribe_media(&ffmpeg_bin, media, &cfg.language, cfg.beam, duration) {
+        match asr.transcribe_media(
+            &ffmpeg_bin,
+            media,
+            &cfg.language,
+            cfg.beam,
+            cfg.timestamps,
+            duration,
+        ) {
             Ok(text) if text.is_empty() => {
                 println!("  -> [-] No speech detected (empty transcript) for '{media_name}'. Skipping.");
                 failed.push(media_name);
