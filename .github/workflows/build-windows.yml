@@ -1,4 +1,4 @@
-name: Build TinyASR Windows DLL
+name: Build TinyASR Windows EXE
 
 on:
   workflow_dispatch:
@@ -10,76 +10,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build tinyasr.dll with Cargo
-        run: cargo rustc --release --lib --features c-api --crate-type cdylib
+      - name: Build standalone tinyasr-batch.exe
+        run: cargo build --release --features c-api --bin tinyasr-batch
 
-      - name: Unpack models and smoke-test tinyasr.dll
+      - name: Package models and run native self-test
         shell: bash
         run: |
-          python - << 'EOF'
-          import ctypes, gzip, pathlib, shutil
-
-          dist = pathlib.Path("dist")
-          dist.mkdir(exist_ok=True)
-
-          dll_dst = dist / "tinyasr.dll"
-          shutil.copy2("target/release/tinyasr.dll", dll_dst)
-          shutil.copy2("include/tinyasr.h", dist / "tinyasr.h")
-
-          # Unpack only the models needed for Hindi/Hinglish + pure English + VAD + paragraphs
-          for name in ["hi-mr-ur.tzf", "en-ru-uk.tzf", "silero_vad.onnx", "tinypar.tpar"]:
-              src = pathlib.Path("models") / f"{name}.gz"
-              dst = dist / name
-              with gzip.open(src, "rb") as fin, open(dst, "wb") as fout:
-                  shutil.copyfileobj(fin, fout)
-              print(f"Unpacked {dst.name} ({dst.stat().st_size / 1048576:.1f} MiB)")
-
-          # Live smoke test on Windows x64
-          lib = ctypes.CDLL(str(dll_dst.resolve()))
-          lib.tinyasr_version.restype = ctypes.c_uint32
-          ver = lib.tinyasr_version()
-          print("tinyasr_version =", ver)
-          assert ver >= 10
-
-          lib.tinyasr_load_file.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
-          lib.tinyasr_load_file.restype = ctypes.c_void_p
-          lib.tinyasr_set_para_file.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
-          lib.tinyasr_set_para_file.restype = ctypes.c_int
-          lib.tinyasr_set_threads.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-          lib.tinyasr_free.argtypes = [ctypes.c_void_p]
-          lib.tinyasr_file_new.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t]
-          lib.tinyasr_file_new.restype = ctypes.c_void_p
-          lib.tinyasr_file_push.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t]
-          lib.tinyasr_file_next.argtypes = [ctypes.c_void_p]
-          lib.tinyasr_file_next.restype = ctypes.c_char_p
-          lib.tinyasr_file_finish.argtypes = [ctypes.c_void_p]
-          lib.tinyasr_file_free.argtypes = [ctypes.c_void_p]
-
-          err = ctypes.create_string_buffer(512)
-          m = lib.tinyasr_load_file(
-              str((dist / "hi-mr-ur.tzf").resolve()).encode("utf-8"),
-              str((dist / "silero_vad.onnx").resolve()).encode("utf-8"),
-              err, len(err),
-          )
-          assert m, f"load failed: {err.value.decode()}"
-          rc = lib.tinyasr_set_para_file(m, str((dist / "tinypar.tpar").resolve()).encode("utf-8"), err, len(err))
-          assert rc == 1, f"para failed: {err.value.decode()}"
-          lib.tinyasr_set_threads(m, 4)
-
-          f = lib.tinyasr_file_new(m, b"hi", 0, err, len(err))
-          assert f, f"file_new failed: {err.value.decode()}"
-          silence = (ctypes.c_float * 16000)()
-          lib.tinyasr_file_push(f, silence, 16000)
-          lib.tinyasr_file_finish(f)
-          while lib.tinyasr_file_next(f):
-              pass
-          lib.tinyasr_file_free(f)
-          lib.tinyasr_free(m)
-          print("SMOKE TEST PASSED!")
-          EOF
+          mkdir -p dist
+          cp target/release/tinyasr-batch.exe dist/tinyasr-batch.exe
+          for f in hi-mr-ur.tzf en-ru-uk.tzf silero_vad.onnx tinypar.tpar; do
+            gzip -dc "models/${f}.gz" > "dist/${f}"
+          done
+          ls -lh dist/
+          ./dist/tinyasr-batch.exe --self-test
 
       - name: Upload portable Windows bundle
         uses: actions/upload-artifact@v4
         with:
-          name: tinyasr-windows-x64
+          name: tinyasr-batch-windows-x64
           path: dist/
