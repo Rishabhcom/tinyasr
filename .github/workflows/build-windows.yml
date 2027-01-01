@@ -1,0 +1,32 @@
+name: Build TinyASR Windows CLI
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build tinyasr static library
+        run: cargo build --release --features c-api
+
+      - name: Compile tinyasr-cli.exe
+        shell: cmd
+        run: >
+          cl /O2 /I include transcribe.c target\release\tinyasr.lib
+          ws2_32.lib userenv.lib bcrypt.lib ntdll.lib
+          /Fe:tinyasr-cli.exe
+
+      - name: Upload tinyasr-cli.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinyasr-windows-x64
+          path: |
+            tinyasr-cli.exe
+            include/tinyasr.h
